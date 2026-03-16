@@ -44,19 +44,70 @@ class AudioCapture:
     def queue(self) -> "queue.Queue[np.ndarray]":
         return self._queue
 
+    def list_input_devices(self) -> list[tuple[int, str]]:
+        """Return available input devices as ``(index, name)`` tuples."""
+        try:
+            devices = sd.query_devices()
+        except Exception as exc:
+            msg = f"查询音频设备失败: {exc}"
+            logger.error(msg)
+            raise AudioCaptureError(msg) from exc
+
+        inputs: list[tuple[int, str]] = []
+        for idx, info in enumerate(devices):
+            if int(info.get("max_input_channels", 0)) > 0:
+                inputs.append((idx, str(info.get("name", "unknown"))))
+        return inputs
+
+    def validate_device(self) -> None:
+        """Fail fast when no usable input device is available."""
+        input_devices = self.list_input_devices()
+        if not input_devices:
+            raise AudioCaptureError(
+                "未检测到可用输入设备。请连接麦克风并检查系统麦克风权限后重试。"
+            )
+
+        summary = ", ".join(f"{idx}:{name}" for idx, name in input_devices[:5])
+        if len(input_devices) > 5:
+            summary += ", ..."
+        logger.info("检测到 %d 个输入设备: %s", len(input_devices), summary)
+
+        if self.device is not None:
+            try:
+                sd.query_devices(self.device, "input")
+            except Exception as exc:
+                msg = (
+                    f"配置的输入设备不可用: {self.device!r} ({exc})。"
+                    f" 可用设备: {summary or '无'}"
+                )
+                raise AudioCaptureError(msg) from exc
+
     def start(self) -> None:
         with self._lock:
             if self._running:
                 return
 
+            self.validate_device()
             self.flush()
             self._stream = self._create_stream(self.device)
             try:
                 self._stream.start()
-            except Exception:
+            except Exception as primary_exc:
                 self._stream.close()
                 self._stream = self._create_stream(self._fallback_device())
-                self._stream.start()
+                try:
+                    self._stream.start()
+                except Exception as fallback_exc:
+                    self._stream.close()
+                    available = ", ".join(
+                        f"{idx}:{name}" for idx, name in self.list_input_devices()
+                    ) or "无"
+                    msg = (
+                        "启动音频输入流失败。"
+                        f" 原始错误: {primary_exc}; 回退错误: {fallback_exc};"
+                        f" 可用输入设备: {available}"
+                    )
+                    raise AudioCaptureError(msg) from fallback_exc
 
             self._running = True
             logger.info(
@@ -102,13 +153,9 @@ class AudioCapture:
 
     def _fallback_device(self) -> Optional[int]:
         try:
-            devices = sd.query_devices()
-            for idx, info in enumerate(devices):
-                if info.get("max_input_channels", 0) > 0:
-                    logger.warning(
-                        "回退至输入设备 #%s (%s)", idx, info.get("name", "unknown")
-                    )
-                    return idx
+            for idx, name in self.list_input_devices():
+                logger.warning("回退至输入设备 #%s (%s)", idx, name)
+                return idx
         except Exception as exc:
             logger.error("查询音频设备失败: %s", exc)
         return None
@@ -122,5 +169,4 @@ class AudioCapture:
             self._queue.put_nowait(frame.copy())
         except queue.Full:
             logger.warning("音频队列已满，丢弃音频帧")
-
 

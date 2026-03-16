@@ -9,9 +9,10 @@ import tempfile
 import threading
 import time
 import itertools
+import copy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -39,9 +40,13 @@ class TranscriptionWorker:
     def __init__(
         self,
         config_path: Optional[str] = None,
+        config_data: Optional[dict[str, Any]] = None,
         on_result: Optional[Callable[[TranscriptionResult], None]] = None,
     ) -> None:
-        self.config = load_config(config_path)
+        if config_data is None:
+            self.config = load_config(config_path)
+        else:
+            self.config = copy.deepcopy(config_data)
         self.on_result = on_result
         self.log_dir = ensure_logging_dir(self.config)
         self.last_segment_path: Optional[Path] = None
@@ -101,15 +106,17 @@ class TranscriptionWorker:
         logger.debug("开始清理 TranscriptionWorker 资源")
         try:
             # 停止录音
-            if self._running.is_set():
+            if hasattr(self, "_running") and self._running.is_set():
                 self.stop()
             
             # 停止转录工作线程
-            self._stop_transcription_worker()
+            if hasattr(self, "_transcription_running"):
+                self._stop_transcription_worker()
             
             # 清理缓冲区
-            with self._buffer_lock:
-                self._buffer.clear()
+            if hasattr(self, "_buffer_lock") and hasattr(self, "_buffer"):
+                with self._buffer_lock:
+                    self._buffer.clear()
             
             # 停止音频捕获
             if hasattr(self, 'audio'):
@@ -436,5 +443,3 @@ class TranscriptionWorker:
             "is_recording": self._running.is_set(),
             "is_transcribing": self.is_transcribing,
         }
-
-

@@ -6,10 +6,16 @@ import argparse
 import logging
 import threading
 import time
+from typing import Optional
 
-import keyboard
-
-from app import HotkeyManager, TranscriptionResult, TranscriptionWorker, load_config, type_text
+from app import (
+    AudioCapture,
+    HotkeyManager,
+    TranscriptionResult,
+    TranscriptionWorker,
+    load_config,
+    type_text,
+)
 from app.plugins.dataset_recorder import wrap_result_handler
 from app.logging_config import setup_logging
 
@@ -25,6 +31,12 @@ _last_toggle_time = 0.0
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Speak Keyboard prototype")
     parser.add_argument("--config", help="Path to config JSON")
+    parser.add_argument(
+        "-d",
+        "--choose-device",
+        action="store_true",
+        help="List input devices and choose one by index interactively",
+    )
     parser.add_argument(
         "--once",
         action="store_true",
@@ -51,9 +63,24 @@ def main() -> None:
     output_method = output_cfg.get("method", "auto")
     append_newline = output_cfg.get("append_newline", False)
 
+    audio_cfg = config["audio"]
+    if args.choose_device:
+        selected = _prompt_audio_device_selection(audio_cfg["sample_rate"], audio_cfg["block_ms"])
+        if selected is not None:
+            audio_cfg["device"] = selected
+
+    # 启动阶段预检查输入设备，避免加载模型后才发现设备不可用
+    logger.info("当前输入设备配置: %r", audio_cfg.get("device"))
+    AudioCapture(
+        sample_rate=audio_cfg["sample_rate"],
+        block_ms=audio_cfg["block_ms"],
+        device=audio_cfg.get("device"),
+    ).validate_device()
+
     # 先创建worker（没有回调）
     worker = TranscriptionWorker(
         config_path=args.config,
+        config_data=config,
         on_result=None,  # 稍后设置
     )
     
@@ -61,7 +88,7 @@ def main() -> None:
     worker.on_result = _make_result_handler(output_method, append_newline, worker)
     if args.save_dataset:
         worker.on_result = wrap_result_handler(worker.on_result, worker, args.dataset_dir)
-    
+
     hotkeys = HotkeyManager()
 
     toggle_combo = config["hotkeys"].get("toggle", "f2")
@@ -74,7 +101,7 @@ def main() -> None:
             input("按 Enter 停止并退出...")
             _toggle(worker)
         else:
-            keyboard.wait()
+            hotkeys.wait()
     except KeyboardInterrupt:
         logger.info("用户中断，正在退出...")
     finally:
@@ -160,6 +187,31 @@ def _toggle(worker: TranscriptionWorker) -> None:
         worker.start()
 
 
+def _prompt_audio_device_selection(sample_rate: int, block_ms: int) -> Optional[int]:
+    probe = AudioCapture(sample_rate=sample_rate, block_ms=block_ms, device=None)
+    devices = probe.list_input_devices()
+    if not devices:
+        raise RuntimeError("当前系统没有可用输入设备")
+
+    print("可用输入设备：")
+    for idx, name in devices:
+        print(f"  {idx}: {name}")
+
+    valid_indexes = {idx for idx, _ in devices}
+    while True:
+        try:
+            raw = input("请输入设备序号（回车跳过并使用当前配置）: ").strip()
+        except EOFError as exc:
+            raise RuntimeError("无法读取设备序号输入（stdin 不可用）") from exc
+
+        if raw == "":
+            return None
+        if raw.lstrip("-").isdigit():
+            selected = int(raw)
+            if selected in valid_indexes:
+                return selected
+        print("输入无效，请输入列表中的设备序号。")
+
+
 if __name__ == "__main__":
     main()
-
