@@ -1,52 +1,150 @@
-"""Text injection utilities for Windows."""
+"""Text injection utilities with platform-aware fallbacks."""
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.wintypes as wintypes
 import logging
+import platform
+import subprocess
 
 
 logger = logging.getLogger(__name__)
 
-SendInput = ctypes.windll.user32.SendInput
-GetMessageExtraInfo = ctypes.windll.user32.GetMessageExtraInfo
+IS_WINDOWS = platform.system() == "Windows"
+IS_MACOS = platform.system() == "Darwin"
 
-INPUT_KEYBOARD = 1
-KEYEVENTF_KEYUP = 0x0002
-KEYEVENTF_UNICODE = 0x0004
-VK_CONTROL = 0x11
-VK_V = 0x56
+if IS_WINDOWS:
+    import ctypes
+    import ctypes.wintypes as wintypes
+
+    SendInput = ctypes.windll.user32.SendInput
+    GetMessageExtraInfo = ctypes.windll.user32.GetMessageExtraInfo
+
+    INPUT_KEYBOARD = 1
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_UNICODE = 0x0004
+    VK_CONTROL = 0x11
+    VK_V = 0x56
+
+    if hasattr(wintypes, "ULONG_PTR"):
+        ULONG_PTR = wintypes.ULONG_PTR  # type: ignore[attr-defined]
+    else:  # Fallback for Python builds lacking ULONG_PTR in wintypes
+        if ctypes.sizeof(ctypes.c_void_p) == ctypes.sizeof(ctypes.c_uint64):
+            ULONG_PTR = ctypes.c_uint64
+        else:
+            ULONG_PTR = ctypes.c_uint32
+
+    class KeyboardInput(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class InputUnion(ctypes.Union):
+        _fields_ = [("ki", KeyboardInput)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("union", InputUnion)]
 
 
-if hasattr(wintypes, "ULONG_PTR"):
-    ULONG_PTR = wintypes.ULONG_PTR  # type: ignore[attr-defined]
-else:  # Fallback for Python builds lacking ULONG_PTR in wintypes
-    if ctypes.sizeof(ctypes.c_void_p) == ctypes.sizeof(ctypes.c_uint64):
-        ULONG_PTR = ctypes.c_uint64
+def type_text(text: str, append_newline: bool = False, method: str = "auto") -> None:
+    if not text:
+        return
+
+    payload = text + ("\r\n" if append_newline else "")
+    logger.debug("注入文本: %s", payload)
+    method = (method or "auto").lower()
+
+    if IS_WINDOWS:
+        _type_text_windows(payload, method)
+        return
+
+    if IS_MACOS:
+        _type_text_macos(payload, method)
+        return
+
+    _type_text_fallback(payload)
+
+
+def _type_text_windows(payload: str, method: str) -> None:
+    if method == "type":
+        order = ["type", "clipboard", "unicode"]
+    elif method == "clipboard":
+        order = ["clipboard", "type", "unicode"]
+    elif method == "unicode":
+        order = ["unicode"]
     else:
-        ULONG_PTR = ctypes.c_uint32
+        order = ["type", "clipboard", "unicode"]
+
+    for mode in order:
+        if mode == "type" and _type_with_keyboard(payload):
+            return
+        if mode == "clipboard" and _try_clipboard_injection(payload):
+            return
+        if mode == "unicode" and _type_with_unicode(payload):
+            return
+
+    logger.error("所有文本注入方式均失败: %s", payload)
 
 
-class KeyboardInput(ctypes.Structure):
-    _fields_ = [
-        ("wVk", wintypes.WORD),
-        ("wScan", wintypes.WORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ULONG_PTR),
-    ]
+def _type_text_macos(payload: str, method: str) -> None:
+    if method == "clipboard":
+        order = ["mac_clipboard", "clipboard_only"]
+    else:
+        order = ["mac_clipboard", "clipboard_only"]
+
+    for mode in order:
+        if mode == "mac_clipboard" and _try_macos_clipboard_injection(payload):
+            return
+        if mode == "clipboard_only" and _copy_to_clipboard(payload):
+            logger.warning("未能自动粘贴，文本已复制到剪贴板，请手动粘贴")
+            return
+
+    logger.error("macOS 文本注入失败: %s", payload)
+    _type_text_fallback(payload)
 
 
-class InputUnion(ctypes.Union):
-    _fields_ = [("ki", KeyboardInput)]
+def _type_text_fallback(payload: str) -> None:
+    if _copy_to_clipboard(payload):
+        logger.warning("当前平台仅支持复制到剪贴板，请手动粘贴")
+        return
+
+    logger.warning("无法访问剪贴板，回退到标准输出")
+    print(payload, end="")
 
 
-class INPUT(ctypes.Structure):
-    _fields_ = [("type", wintypes.DWORD), ("union", InputUnion)]
+def _type_with_keyboard(payload: str) -> bool:
+    if not IS_WINDOWS:
+        return False
+
+    try:
+        import keyboard
+
+        keyboard.write(payload, delay=0)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("keyboard.write 失败: %s", exc)
+        return False
+
+
+def _type_with_unicode(payload: str) -> bool:
+    if not IS_WINDOWS:
+        return False
+
+    success = True
+    for char in payload:
+        if not _emit_unicode_char(char):
+            success = False
+            break
+    return success
 
 
 def _emit_unicode_char(char: str) -> bool:
+    if not IS_WINDOWS:
+        return False
+
     code_point = ord(char)
     input_array_type = INPUT * 2
     inputs = input_array_type(
@@ -83,55 +181,10 @@ def _emit_unicode_char(char: str) -> bool:
     return True
 
 
-def type_text(text: str, append_newline: bool = False, method: str = "auto") -> None:
-    if not text:
-        return
-
-    payload = text + ("\r\n" if append_newline else "")
-    logger.debug("注入文本: %s", payload)
-
-    method = (method or "auto").lower()
-    if method == "type":
-        order = ["type", "clipboard", "unicode"]
-    elif method == "clipboard":
-        order = ["clipboard", "type", "unicode"]
-    elif method == "unicode":
-        order = ["unicode"]
-    else:
-        order = ["type", "clipboard", "unicode"]
-
-    for mode in order:
-        if mode == "type" and _type_with_keyboard(payload):
-            return
-        if mode == "clipboard" and _try_clipboard_injection(payload):
-            return
-        if mode == "unicode" and _type_with_unicode(payload):
-            return
-
-    logger.error("所有文本注入方式均失败: %s", payload)
-
-
-def _type_with_keyboard(payload: str) -> bool:
-    try:
-        import keyboard
-
-        keyboard.write(payload, delay=0)
-        return True
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("keyboard.write 失败: %s", exc)
+def _try_clipboard_injection(payload: str) -> bool:
+    if not IS_WINDOWS:
         return False
 
-
-def _type_with_unicode(payload: str) -> bool:
-    success = True
-    for char in payload:
-        if not _emit_unicode_char(char):
-            success = False
-            break
-    return success
-
-
-def _try_clipboard_injection(payload: str) -> bool:
     try:
         import pyperclip
     except ImportError:
@@ -159,6 +212,9 @@ def _try_clipboard_injection(payload: str) -> bool:
 
 
 def _emit_ctrl_v() -> bool:
+    if not IS_WINDOWS:
+        return False
+
     input_array_type = INPUT * 4
     inputs = input_array_type(
         INPUT(
@@ -214,11 +270,45 @@ def _emit_ctrl_v() -> bool:
     sent = SendInput(len(inputs), pointer, ctypes.sizeof(INPUT))
     if sent != len(inputs):
         logger.warning("SendInput Ctrl+V 失败，返回值=%s", sent)
-        # 尝试一次退避后再次发送
         sent_retry = SendInput(len(inputs), pointer, ctypes.sizeof(INPUT))
         if sent_retry != len(inputs):
             logger.warning("SendInput Ctrl+V 第二次重试失败，返回值=%s", sent_retry)
             return False
-
     return True
 
+
+def _try_macos_clipboard_injection(payload: str) -> bool:
+    if not IS_MACOS:
+        return False
+
+    if not _copy_to_clipboard(payload):
+        return False
+
+    script = 'tell application "System Events" to keystroke "v" using command down'
+    try:
+        subprocess.run(
+            ["osascript", "-e", script],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("macOS 自动粘贴失败，请检查辅助功能权限: %s", exc)
+        return False
+
+
+def _copy_to_clipboard(payload: str) -> bool:
+    try:
+        import pyperclip
+    except ImportError:
+        logger.warning("未安装 pyperclip，无法写入剪贴板")
+        return False
+
+    try:
+        pyperclip.copy(payload)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("写入剪贴板失败: %s", exc)
+        return False
